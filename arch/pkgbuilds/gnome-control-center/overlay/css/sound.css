@@ -32,7 +32,7 @@ navigation-split-view > .content-pane row.combo > box.header > box.suffixes > bo
 /* Debian 48 (S7b): device and profile pickers are GtkComboBox widgets in a
  * plain row, not AdwComboRow. Give their arrow the same round badge as the
  * shared popup rows. Inert on 51, which has no combobox nodes here. */
-navigation-split-view > .content-pane combobox arrow {
+navigation-split-view > .content-pane ccsoundpanel combobox arrow {
   min-width: 36px;
   min-height: 36px;
   margin-left: 8px;
@@ -42,7 +42,7 @@ navigation-split-view > .content-pane combobox arrow {
   -gtk-icon-size: 16px;
 }
 
-navigation-split-view > .content-pane combobox button.combo {
+navigation-split-view > .content-pane ccsoundpanel combobox button.combo {
   background: none;
   box-shadow: none;
   color: alpha(currentColor, 0.6);
