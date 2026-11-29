@@ -67,9 +67,20 @@ navigation-split-view > .sidebar-pane {
   background-color: var(--sidebar-bg-color);
 }
 
+/* Outer corners follow the window radius (libadwaita csd: 15px), like the
+ * macOS window. Inner edges stay square where the two panes meet. */
 .cc-sidebar-pane {
   margin: 0;
-  border-radius: 0;
+  border-radius: 15px 0 0 15px;
+  overflow: hidden;
+}
+
+navigation-split-view > .sidebar-pane {
+  border-radius: 15px 0 0 15px;
+}
+
+navigation-split-view > .content-pane {
+  border-radius: 0 15px 15px 0;
 }
 
 list.navigation-sidebar.cc-sidebar > row {
