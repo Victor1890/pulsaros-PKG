@@ -17,6 +17,7 @@
 
 #include <clocale>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <vector>
 
@@ -39,7 +40,9 @@ int main(int argc, char** argv) {
                                      .height = 680,
                                      .minWidth = 720,
                                      .minHeight = 460,
-                                     .autosaveName = "main"});
+                                     .autosaveName = "main",
+                                     .backgroundBlur = true,
+                                     .backgroundOpacity = 0.78f});
     window.setTitleVisible(false);  // the toolbar shows the panel title after the navigation buttons
 
     auto titleLabel = Label("").font(TextStyle::Title3).lineLimit(1);
@@ -48,7 +51,46 @@ int main(int argc, char** argv) {
         Button(Icon::ChevronRight).style(ButtonStyle::Borderless).tooltip("Forward (Alt+→)").disabled();
 
     auto search = SearchField("Search").padding(Insets(0, 10, 8, 10));
-    auto sidebar = Sidebar(std::vector<SidebarItem>{}).selectionStyle(SidebarSelectionStyle::Accent).header(search);
+
+    std::string displayName = g_get_real_name() ? g_get_real_name() : "";
+    if (displayName.empty() || displayName == "Unknown") {
+        displayName = g_get_user_name() ? g_get_user_name() : "Usuario";
+    }
+    if (!displayName.empty() && std::islower(static_cast<unsigned char>(displayName[0]))) {
+        displayName[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(displayName[0])));
+    }
+
+    std::shared_ptr<ImageData> userFace;
+    const char* homeDir = g_get_home_dir();
+    if (homeDir) {
+        std::string facePath = std::string(homeDir) + "/.face";
+        if (std::filesystem::exists(facePath)) {
+            userFace = ImageData::load(facePath, 96);
+        }
+    }
+
+    Element avatarWidget;
+    if (userFace) {
+        avatarWidget = Canvas([userFace](Painter& p, const Rect& r) {
+            const float radius = r.width * 0.5f;
+            p.drawImage(r, *userFace, radius);
+        }).frame(32, 32);
+    } else {
+        avatarWidget = ui::tile(Icon::PersonCircle, theme().colors.orange, 32);
+    }
+
+    auto accountRow = ui::ClickRow({
+        avatarWidget,
+        VStack({
+            Label(displayName).font(TextStyle::Headline).lineLimit(1),
+            Label("Cuentas de Internet").secondary().font(TextStyle::Caption).lineLimit(1)
+        }).spacing(1),
+        Spacer(),
+        ui::glyph(Icon::ChevronRight, 10, true)
+    }).padding(Insets(2, 6, 4, 6));
+
+    auto sidebarHeader = VStack({search, accountRow}).spacing(4);
+    auto sidebar = Sidebar(std::vector<SidebarItem>{}).selectionStyle(SidebarSelectionStyle::Accent).header(sidebarHeader);
     auto placeholder = VStack({});
     auto split = SplitView(sidebar, placeholder).sidebarWidth(230).sidebarLimits(190, 320);
 
@@ -65,13 +107,15 @@ int main(int argc, char** argv) {
         const std::string q = ui::lower(query);
         int group = -1;
         for (const auto& p : panels()) {
+            if (p.group < 0) continue;
             if (!q.empty() && ui::lower(mayo::uiText(p.title)).find(q) == std::string::npos &&
                 std::string(p.keywords).find(q) == std::string::npos)
                 continue;
             // Groups are separated by an untitled header (a gap), like System Settings.
             if (q.empty() && group != -1 && p.group != group) items.push_back(SidebarItem::header(""));
             group = p.group;
-            items.push_back(SidebarItem(p.id, p.icon, mayo::uiText(p.title)).withTile(theme().colors.*p.tint));
+            auto item = SidebarItem(p.id, p.icon, mayo::uiText(p.title)).withTile(theme().colors.*p.tint);
+            items.push_back(std::move(item));
         }
         sidebar.setItems(std::move(items));
         sidebar.selection(current);
@@ -85,6 +129,7 @@ int main(int argc, char** argv) {
             forward.clear();
         }
         current = id;
+        if (id == "account") built.erase("account");
         auto it = built.find(id);
         if (it == built.end()) it = built.emplace(id, info->build(ctx)).first;
         split.setDetail(it->second);
@@ -98,6 +143,7 @@ int main(int argc, char** argv) {
         for (auto h = hooks.first; h != hooks.second; ++h) h->second();
     };
     ctx.show = [&](const std::string& id) { show(id, true); };
+    accountRow.onClick([&] { show("account", true); });
     auto goBack = [&] {
         if (back.empty()) return;
         forward.push_back(current);

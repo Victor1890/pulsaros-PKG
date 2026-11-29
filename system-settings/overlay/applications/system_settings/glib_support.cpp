@@ -161,6 +161,14 @@ GSubprocessLauncher* launcher(GSubprocessFlags flags) {
     GSubprocessLauncher* l = g_subprocess_launcher_new(flags);
     // Parsing relies on untranslated output; pactl's JSON writer also chokes on some locales.
     g_subprocess_launcher_setenv(l, "LC_ALL", "C.UTF-8", TRUE);
+    const char* rdir = g_get_user_runtime_dir();
+    if (rdir && *rdir) {
+        g_subprocess_launcher_setenv(l, "XDG_RUNTIME_DIR", rdir, TRUE);
+    }
+    const char* home = g_get_home_dir();
+    if (home && *home) {
+        g_subprocess_launcher_setenv(l, "HOME", home, TRUE);
+    }
     return l;
 }
 

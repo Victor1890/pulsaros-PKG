@@ -620,7 +620,22 @@ Element pulsarFeaturesSection() {
     rows.push_back(FormRow("Mouse & Trackpad Cursors", cursorPicker,
                            "Tahoe cursor with drop shadow or classic Adwaita"));
 
-    // 6. Shell Layout Restore
+    // 6. Smooth Cursor Glide Motion
+    gx::Key smoothCursorKey("org.gnome.shell.extensions.pulsaros-ui-tweaks", "smooth-cursor");
+    rows.push_back(ui::toggleRow("Smooth Cursor Glide", smoothCursorKey,
+                                 "Fluid macOS-like spring motion and scalable cursor"));
+
+    // 7. Top Bar Menu & Control Center
+    bool menuBarActive = (notchRes.out.find("pulsar-menu-bar@inled.es") != std::string::npos);
+    auto menuBarToggle = Toggle("", menuBarActive);
+    menuBarToggle.onChange([](bool active) {
+        if (active) gx::run({"gnome-extensions", "enable", "pulsar-menu-bar@inled.es"});
+        else gx::run({"gnome-extensions", "disable", "pulsar-menu-bar@inled.es"});
+    });
+    rows.push_back(FormRow("Separate Menu Bar Icons", menuBarToggle,
+                           "Show individual Wi-Fi, Bluetooth and Control Center icons"));
+
+    // 8. Shell Layout Restore
     auto restoreLayoutBtn = Button("Restore Layout");
     restoreLayoutBtn.onClick([] {
         gx::run({"/usr/bin/pulsaros-restore-shell-layout"});
@@ -819,8 +834,220 @@ Element searchPanel(Context& ctx) {
         disableExternal.watch(syncEnabled);
     }
 
+    auto sayriKey = [](std::string groupKey, std::string fallback = "", std::string type = "s") {
+        auto b = std::make_shared<gx::KeyBackend>();
+        b->type = type;
+        b->fallback = fallback;
+        b->read = [groupKey, fallback, type]() -> std::optional<std::string> {
+            auto res = gx::runSync({"sayri-config", "get", groupKey});
+            if (res.status == 0) {
+                auto pos = res.out.find('=');
+                if (pos != std::string::npos) {
+                    std::string val = ui::trim(res.out.substr(pos + 1));
+                    if (type == "b") return (val == "True" || val == "true" || val == "1") ? "true" : "false";
+                    return val;
+                }
+            }
+            return fallback;
+        };
+        b->write = [groupKey, type](const std::optional<std::string>& val, gx::WriteDone done) {
+            if (!val) {
+                if (done) done(gx::WriteResult::failure("No value"));
+                return gx::WriteResult::failure("No value");
+            }
+            std::string v = *val;
+            if (type == "b") v = (v == "true" || v == "1") ? "true" : "false";
+            auto res = gx::runSync({"sayri-config", "set", groupKey, v});
+            gx::WriteResult r = res.status == 0 ? gx::WriteResult{} : gx::WriteResult::failure(res.err);
+            if (done) done(r);
+            return r;
+        };
+        return gx::Key(b);
+    };
+
+    auto launchSayri = Button(mayo::uiText("Open Sayri")).style(ButtonStyle::Prominent).onClick([] {
+        gx::background([] { (void)gx::runSync({"sayri", "--launch-ui"}); });
+    });
+    auto testSayriVoice = Button(mayo::uiText("Test Voice")).onClick([] {
+        gx::background([] { (void)gx::runSync({"sayri", "--speak", "Hola, soy Sayri en Pulsar OS."}); });
+    });
+    auto restartSayriDaemon = Button(mayo::uiText("Restart Daemon")).onClick([] {
+        gx::background([] {
+            (void)gx::runSync({"sayri", "daemon", "stop"});
+            (void)gx::runSync({"sayri", "daemon", "start"});
+        });
+    });
+
+    std::vector<Element> sayriActions{
+        FormRow(HStack({
+            Label("Sayri").font(TextStyle::Headline),
+            Spacer(),
+            restartSayriDaemon,
+            testSayriVoice,
+            launchSayri
+        }).spacing(8).align(Alignment::Center))
+    };
+
+    auto downloadWhisperBtn = Button(mayo::uiText("Install")).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "downloads", "whisper"});
+            std::string msg = res.status == 0 ? "Whisper CLI instalado correctamente." : ("Error: " + res.err);
+            (void)gx::runSync({"zenity", "--info", "--title=Descargas Sayri", "--text=" + msg});
+        });
+    });
+    auto downloadPiperBtn = Button(mayo::uiText("Install")).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "downloads", "piper"});
+            std::string msg = res.status == 0 ? "Piper TTS instalado correctamente." : ("Error: " + res.err);
+            (void)gx::runSync({"zenity", "--info", "--title=Descargas Sayri", "--text=" + msg});
+        });
+    });
+    auto downloadBaseModelBtn = Button(mayo::uiText("Download")).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "downloads", "model", "base", "es"});
+            std::string msg = res.status == 0 ? "Modelo Whisper Base (Español) descargado." : ("Error: " + res.err);
+            (void)gx::runSync({"zenity", "--info", "--title=Descargas Sayri", "--text=" + msg});
+        });
+    });
+    auto downloadVoiceBtn = Button(mayo::uiText("Download")).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "downloads", "voice", "es", "sharvard"});
+            std::string msg = res.status == 0 ? "Voz Sharvard (Español) descargada." : ("Error: " + res.err);
+            (void)gx::runSync({"zenity", "--info", "--title=Descargas Sayri", "--text=" + msg});
+        });
+    });
+    auto checkDownloadsStatusBtn = Button(mayo::uiText("Check Status")).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "downloads", "status"});
+            std::string msg = res.out.empty() ? (res.err.empty() ? "Sin datos" : res.err) : res.out;
+            (void)gx::runSync({"zenity", "--info", "--title=Estado de Componentes Sayri", "--text=" + msg, "--width=450"});
+        });
+    });
+
+    std::vector<Element> sayriDownloadsRows{
+        FormRow("Whisper CLI (STT Binary)", downloadWhisperBtn, "Speech-to-text offline engine"),
+        FormRow("Piper TTS (TTS Binary)", downloadPiperBtn, "Neural voice synthesis offline engine"),
+        FormRow("Speech Model (STT)", downloadBaseModelBtn, "Whisper Base Spanish (~142 MB)"),
+        FormRow("Neural Voice (TTS)", downloadVoiceBtn, "Piper Sharvard Spanish voice"),
+        FormRow("Component Status", checkDownloadsStatusBtn, "Verify installed models and local binaries")
+    };
+
+    auto generatePinBtn = Button(mayo::uiText("Generate PIN")).style(ButtonStyle::Prominent).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "gateway", "pin"});
+            std::string pin = ui::trim(res.out);
+            if (pin.empty() && !res.err.empty()) pin = res.err;
+            std::string text = "Código PIN de emparejamiento para conectar Sayri con dispositivos móviles o pasarelas:\n\n" +
+                               pin + "\n\nIntroduce este código en la aplicación cliente antes de que caduque.";
+            (void)gx::runSync({"zenity", "--info", "--title=PIN de Emparejamiento Sayri", "--text=" + text, "--width=420"});
+        });
+    });
+    auto gatewayStatusBtn = Button(mayo::uiText("View Status")).onClick([] {
+        gx::background([] {
+            auto res = gx::runSync({"sayri", "gateway", "status"});
+            std::string msg = res.out.empty() ? (res.err.empty() ? "No hay pasarelas activas" : res.err) : res.out;
+            (void)gx::runSync({"zenity", "--info", "--title=Estado de Gateways Sayri", "--text=" + msg, "--width=450"});
+        });
+    });
+
+    std::vector<Element> sayriGatewayRows{
+        ui::toggleRow("Enable Remote API Server", sayriKey("api.enabled", "true", "b"),
+                      "REST API server for mobile clients and smart home integrations"),
+        ui::textRow("API Port", sayriKey("api.port", "8765"), "Network listening port"),
+        ui::toggleRow("Gateway Host Mode", sayriKey("security.gateway_owner_host_mode", "true", "b"),
+                      "Permits authorized mobile devices and local gateways to connect"),
+        FormRow("Mobile Pairing (OTP)", generatePinBtn, "Connect Sayri companion apps"),
+        FormRow("Gateways Overview", gatewayStatusBtn, "Active local and remote gateway connections")
+    };
+
+    std::vector<Element> sayriVoiceRows{
+        ui::toggleRow("Enable Sayri Voice Assistant", sayriKey("tts.enabled", "true", "b"),
+                      "Voice interaction and intelligent assistant capabilities"),
+        ui::pickerRow("Listening Mode", sayriKey("stt.mode", "wakeword"),
+                      {{"Wakeword (Hey Sayri)", "wakeword"},
+                       {"Always Listening", "always"},
+                       {"Manual (Push-to-Talk)", "manual"},
+                       {"Disabled", "disabled"}},
+                      "How Sayri listens for voice input"),
+        ui::textRow("Wake Word", sayriKey("stt.wake_word", "hey sayri"), "Phrase to trigger Sayri"),
+        ui::toggleRow("Live Transcript", sayriKey("stt.live_transcript", "true", "b"),
+                      "Show spoken words in real time while speaking"),
+        ui::pickerRow("Assistant Voice", sayriKey("tts.voice", "sharvard"),
+                      {{"Spanish — Sharvard", "sharvard"},
+                       {"Spanish — DaveFX", "davefx"},
+                       {"Spanish — Carlfm", "carlfm"},
+                       {"Spanish (Mexico) — Claude", "claude"},
+                       {"Spanish (Mexico) — Ald", "ald"},
+                       {"Catalan — Ona", "upc_ona"},
+                       {"English — Amy", "amy"},
+                       {"English — Ryan", "ryan"}},
+                      "Text-to-speech voice model"),
+        ui::pickerRow("Voice Quality", sayriKey("tts.quality", "medium"),
+                      {{"Medium (Balanced)", "medium"},
+                       {"High (Maximum fidelity)", "high"},
+                       {"Low (Fastest)", "low"}}),
+        ui::pickerRow("Speech Speed", sayriKey("tts.speed", "1.0"),
+                      {{"0.8× (Slower)", "0.8"},
+                       {"1.0× (Normal)", "1.0"},
+                       {"1.2× (Faster)", "1.2"},
+                       {"1.5× (Fast)", "1.5"}}),
+        ui::pickerRow("Recognition Model (STT)", sayriKey("stt.model_size", "base"),
+                      {{"tiny — Fastest (~75 MB)", "tiny"},
+                       {"base — Balanced (~142 MB)", "base"},
+                       {"small — Precise (~466 MB)", "small"},
+                       {"medium — High Accuracy (~1.5 GB)", "medium"},
+                       {"large-v3 — Best Quality (~3.1 GB)", "large-v3"}},
+                      "Whisper speech recognition model size"),
+        ui::pickerRow("Recognition Language", sayriKey("stt.language", "es"),
+                      {{"Spanish (es)", "es"},
+                       {"English (en)", "en"},
+                       {"Auto-detect", "auto"},
+                       {"Catalan (ca)", "ca"},
+                       {"Galego (gl)", "gl"},
+                       {"Basque (eu)", "eu"},
+                       {"French (fr)", "fr"},
+                       {"German (de)", "de"},
+                       {"Italian (it)", "it"}},
+                      "Spoken language for speech-to-text"),
+    };
+
+    std::vector<Element> sayriLlmRows{
+        ui::textRow("AI Model", sayriKey("provider.model", "qwen3.5:9b"), "Model name (e.g. qwen3.5:9b, gpt-4o, llama3.2)"),
+        ui::textRow("API Base URL", sayriKey("provider.base_url", "http://127.0.0.1:52625/v1"), "OpenAI-compatible server URL"),
+        ui::textRow("API Key", sayriKey("provider.api_key", ""), "Leave blank for local servers"),
+        ui::toggleRow("Agent & System Tools", sayriKey("provider.agent_mode", "true", "b"),
+                      "Allows Sayri to control apps, settings, and run system tasks"),
+        ui::textRow("Temperature", sayriKey("provider.temperature", "0.7"), "Creativity level (0.0 to 1.0)"),
+        ui::textRow("Max Tokens", sayriKey("provider.max_tokens", "512"), "Maximum length of assistant response"),
+        ui::textRow("Filter Thoughts", sayriKey("provider.strip_patterns", "<thought>.*?</thought>"),
+                    "Regex patterns to hide internal reasoning blocks"),
+    };
+
+    std::vector<Element> sayriUiRows{
+        ui::pickerRow("Interface Style", sayriKey("ui.default_ui", "desktop"),
+                      {{"Liquid Glass (macOS / iOS 27)", "desktop"},
+                       {"Floating Cajita", "cajita"},
+                       {"Floating Orb", "orb"}},
+                      "Visual interface overlay style"),
+        ui::pickerRow("Startup Behavior", sayriKey("ui.autostart_mode", "ui"),
+                      {{"Start Liquid Glass UI & Daemon at login", "ui"},
+                       {"Start background daemon only", "daemon"},
+                       {"Do not start automatically", "off"}},
+                      "When Sayri automatically launches"),
+        ui::toggleRow("Always on Top", sayriKey("ui.always_on_top", "true", "b"),
+                      "Keep Sayri assistant floating above other windows"),
+        ui::toggleRow("Dismiss on Click Outside", sayriKey("ui.close_on_click_outside", "true", "b"),
+                      "Automatically close Sayri when clicking elsewhere")
+    };
+
     std::vector<Element> sections{
-        ui::section({}, {ui::toggleRow("App Search", disableExternal, "Search results from apps in the Activities Overview", true)}),
+        ui::section({}, sayriActions),
+        ui::section("Sayri Gateways & Connect", sayriGatewayRows),
+        ui::section("Sayri Downloads & Models", sayriDownloadsRows),
+        ui::section("Sayri Voice & Interaction", sayriVoiceRows),
+        ui::section("Language Model (LLM Provider)", sayriLlmRows),
+        ui::section("Interface & Behavior", sayriUiRows),
+        ui::section("Spotlight", {ui::toggleRow("App Search", disableExternal, "Search results from apps in the Activities Overview", true)}),
         ui::section("Search Results", rows, "Apps can be turned off individually."),
     };
 

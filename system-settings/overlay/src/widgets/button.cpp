@@ -1,4 +1,5 @@
 #include "mayonnaise/widgets/button.hpp"
+#include "mayonnaise/ui_translation.hpp"
 
 #include <cmath>
 
@@ -19,14 +20,16 @@ Font buttonFont(ControlSize size, ButtonStyle style) {
     return f;
 }
 
-float iconSize(ControlSize size) { return size == ControlSize::Small ? 12.0f : size == ControlSize::Large ? 16.0f : 14.0f; }
+float iconSize(ControlSize size) {
+    return size == ControlSize::Small ? 12.0f : size == ControlSize::Large ? 16.0f : 14.0f;
+}
 
 }  // namespace
 
-ButtonView::ButtonView(std::string title) : m_title(std::move(title)) {}
+ButtonView::ButtonView(std::string title) : m_title(uiText(title)) {}
 
 void ButtonView::setTitle(std::string title) {
-    m_title = std::move(title);
+    m_title = uiText(title);
     invalidateLayout();
 }
 
@@ -72,61 +75,35 @@ void ButtonView::draw(Painter& p) {
     Color text = c.label;
     switch (m_style) {
         case ButtonStyle::Default: {
-            // Pulsar OS Liquid Glass button styling
-            Color top = dark ? Color::white(0.20f + hover * 0.08f) : Color::white(0.96f + hover * 0.04f);
-            Color bottom = dark ? Color::white(0.10f + hover * 0.06f) : Color::white(0.74f + hover * 0.08f);
-            if (press > 0.01f) {
-                top = top.mix(Color::black(), 0.18f * press);
-                bottom = bottom.mix(Color::black(), 0.18f * press);
-            }
-            p.drawShadow(r, radius, dark ? Color::black(0.40f) : Color::black(0.12f), 4.0f, {0, 1.0f});
-            p.fillVerticalGradient(r, radius, top, bottom);
-            Color border = dark ? Color::white(0.18f + hover * 0.08f) : Color::black(0.10f).mix(Color::white(), 0.35f);
-            p.strokeRoundedRect(r, radius, border, 0.75f);
-            // Specular top rim highlight (Liquid Glass signature)
-            const float rimH = std::min(r.height * 0.45f, 13.0f);
-            p.pushClip({r.x, r.y, r.width, rimH});
-            p.strokeRoundedRect(r.inset(0.5f), radius - 0.5f, Color::white(dark ? 0.30f : 0.85f), 1.0f);
-            p.popClip();
+            Color fill = dark ? Color::white(0.12f).mix(Color::white(0.18f), hover).mix(Color::white(0.24f), press)
+                              : Color::black(0.06f).mix(Color::black(0.10f), hover).mix(Color::black(0.14f), press);
+            p.fillRoundedRect(r, radius, fill);
+            p.strokeRoundedRect(r, radius, dark ? Color::white(0.15f) : Color::black(0.10f), 0.75f);
             break;
         }
         case ButtonStyle::Prominent:
         case ButtonStyle::Destructive: {
             Color base = m_style == ButtonStyle::Prominent ? c.accent : c.destructive;
-            Color top = base.lighter(0.12f).mix(base.lighter(0.20f), hover).mix(base.lighter(-0.10f), press);
-            Color bottom = base.mix(base.lighter(0.06f), hover).mix(base.lighter(-0.20f), press);
-            p.drawShadow(r, radius, base.withAlpha(dark ? 0.45f : 0.35f), 5.0f, {0, 1.5f});
-            p.fillVerticalGradient(r, radius, top, bottom);
-            p.strokeRoundedRect(r, radius, Color::white(dark ? 0.25f : 0.40f), 0.75f);
-            // Specular top rim highlight
-            const float rimH = std::min(r.height * 0.45f, 14.0f);
-            p.pushClip({r.x, r.y, r.width, rimH});
-            p.strokeRoundedRect(r.inset(0.5f), radius - 0.5f, Color::white(0.55f), 1.0f);
-            p.popClip();
+            Color fill = base.mix(base.lighter(0.08f), hover).mix(base.lighter(-0.16f), press);
+            p.drawShadow(r, radius, base.withAlpha(dark ? 0.35f : 0.28f), 3.0f, {0, 1});
+            // Faint top-to-bottom sheen keeps large filled areas from looking flat.
+            p.fillVerticalGradient(r, radius, fill.lighter(0.06f), fill);
+            p.strokeRoundedRect(r, radius, Color::white(0.12f), 0.5f);
             text = c.onAccent;
             break;
         }
         case ButtonStyle::Borderless: {
-            if (hover > 0.01f || press > 0.01f) {
-                Color fill = dark ? Color::white(0.12f * hover + 0.18f * press)
-                                  : Color::black(0.06f * hover + 0.12f * press);
-                p.fillRoundedRect(r, radius, fill);
-                Color border = dark ? Color::white(0.15f * hover) : Color::black(0.05f * hover);
-                p.strokeRoundedRect(r, radius, border, 0.5f);
-                const float rimH = std::min(r.height * 0.45f, 10.0f);
-                p.pushClip({r.x, r.y, r.width, rimH});
-                p.strokeRoundedRect(r.inset(0.5f), radius - 0.5f, Color::white(dark ? 0.20f * hover : 0.60f * hover), 0.75f);
-                p.popClip();
-            }
+            Color fill = c.hover.multipliedAlpha(hover).mix(c.fill, press);
+            if (fill.a > 0.001f) p.fillRoundedRect(r, radius, fill);
             text = foreground().value_or(m_title.empty() ? c.secondaryLabel : c.label);
             if (m_title.empty()) text = text.mix(c.label, hover);
             break;
         }
         case ButtonStyle::Glass: {
-            p.drawShadow(r, radius, c.shadow.multipliedAlpha(0.5f), 8.0f, {0, 2});
             MaterialStyle glass = t.material(Material::Glass);
             glass.tint = glass.tint.mix(dark ? Color::white(0.16f) : Color::white(0.6f), hover * 0.5f + press * 0.5f);
             p.drawMaterial(r, radius, glass);
+            p.drawShadow(r, radius, c.shadow.multipliedAlpha(0.5f), 8.0f, {0, 2}, 0, true);
             break;
         }
     }

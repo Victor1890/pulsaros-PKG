@@ -272,6 +272,46 @@ std::string scaleText(double s) {
     return buf;
 }
 
+constexpr const char* kPowerPlugin = "org.gnome.settings-daemon.plugins.power";
+
+/// Picker for "suspend after" that drives two keys: the action type and its timeout.
+FormRow suspendRow(const std::string& title, const std::string& prefix) {
+    gx::Key type(kPowerPlugin, prefix + "-type");
+    gx::Key timeout(kPowerPlugin, prefix + "-timeout");
+    const std::vector<int> minutes{0, 15, 20, 25, 30, 45, 60, 80, 90, 100, 120};
+    std::vector<std::string> names;
+    for (int m : minutes) names.push_back(m == 0 ? "Off" : ui::formatDuration(m * 60));
+    if (!type || !timeout) return ui::pickerRow(title, {}, {});
+    auto backend = std::make_shared<gx::KeyBackend>();
+    backend->type = "i";
+    backend->fallback = "0";
+    backend->read = [type, timeout, minutes]() -> std::optional<std::string> {
+        if (type.getString() == "nothing") return "0";
+        int best = 1;
+        for (size_t i = 1; i < minutes.size(); ++i) {
+            if (std::abs(minutes[i] * 60 - timeout.getInt()) <
+                std::abs(minutes[static_cast<size_t>(best)] * 60 - timeout.getInt()))
+                best = static_cast<int>(i);
+        }
+        return std::to_string(best);
+    };
+    backend->writable = [type, timeout] { return type.writable() && timeout.writable(); };
+    backend->write = [type, timeout, minutes](const std::optional<std::string>& value, gx::WriteDone) {
+        const int i = value ? std::atoi(value->c_str()) : 0;
+        if (i == 0) return type.setString("nothing");
+        if (i < 0 || i >= static_cast<int>(minutes.size())) return gx::WriteResult::failure("Invalid suspend timeout");
+        auto result = timeout.setInt(minutes[static_cast<size_t>(i)] * 60);
+        return result.ok() ? type.setString("suspend") : result;
+    };
+    backend->watch = [type, timeout](std::function<void()> fn) {
+        type.watch(fn);
+        timeout.watch(std::move(fn));
+    };
+    std::vector<ui::Option> options;
+    for (size_t i = 0; i < names.size(); ++i) options.push_back({names[i], std::to_string(i)});
+    return ui::pickerRow(title, gx::Key(backend), options);
+}
+
 class DisplaysPanel {
     struct KeepPrompt;
 
@@ -290,6 +330,7 @@ public:
         std::vector<Element> out{m_body};
         if (auto b = brightnessSection()) out.push_back(b);
         out.push_back(desk::kde() ? kde::nightLightSection() : nightLightSection());
+        out.push_back(energySection());
         return out;
     }
 
@@ -797,6 +838,19 @@ private:
                                           "Left is warmer")});
     }
 
+    Element energySection() {
+        if (desk::kde()) return Element();
+        return ui::section("Screen Sleep & Energy Saving",
+                           {ui::pickerRow("Turn display off after", gx::Key("org.gnome.desktop.session", "idle-delay"),
+                                         {{"1 minute", "60"}, {"2 minutes", "120"}, {"3 minutes", "180"},
+                                          {"5 minutes", "300"}, {"10 minutes", "600"}, {"15 minutes", "900"},
+                                          {"30 minutes", "1800"}, {"Never", "0"}},
+                                         "Turns off the display to save power when not in use"),
+                            ui::toggleRow("Dim screen when inactive", gx::Key(kPowerPlugin, "idle-dim"),
+                                          "Slightly dims brightness before turning the screen off"),
+                            suspendRow("Automatic Suspend When Inactive", "sleep-inactive-ac")});
+    }
+
     struct KeepPrompt {
         int seconds = 20;
         bool decided = false;
@@ -884,6 +938,68 @@ std::vector<AudioDevice> parseDevices(const std::string& text, bool sources) {
         a.activePort = d["active_port"].string();
         out.push_back(std::move(a));
     }
+
+    if (out.empty()) {
+        auto plainRes = gx::runSync({"pactl", "list", sources ? "sources" : "sinks"});
+        if (!plainRes.out.empty()) {
+            AudioDevice cur;
+            for (const auto& rawLine : ui::split(plainRes.out, '\n')) {
+                std::string line = ui::trim(rawLine);
+                if (line.rfind(sources ? "Source #" : "Sink #", 0) == 0) {
+                    if (!cur.name.empty()) out.push_back(std::move(cur));
+                    cur = AudioDevice{};
+                } else if (line.rfind("Name: ", 0) == 0) {
+                    cur.name = ui::trim(line.substr(6));
+                } else if (line.rfind("Description: ", 0) == 0) {
+                    cur.description = ui::trim(line.substr(13));
+                } else if (line.rfind("Mute: ", 0) == 0) {
+                    cur.mute = (line.find("yes") != std::string::npos);
+                } else if (line.find('%') != std::string::npos && line.find("Volume:") != std::string::npos) {
+                    auto p = line.find('%');
+                    auto start = line.rfind('/', p);
+                    if (start != std::string::npos) {
+                        cur.volume = std::atoi(ui::trim(line.substr(start + 1, p - start - 1)).c_str());
+                    }
+                }
+            }
+            if (!cur.name.empty()) out.push_back(std::move(cur));
+        }
+    }
+
+    if (out.empty()) {
+        auto wpRes = gx::runSync({"wpctl", "status"});
+        bool inSection = false;
+        for (const auto& rawLine : ui::split(wpRes.out, '\n')) {
+            std::string line = ui::trim(rawLine);
+            if (line.find(sources ? "Sources:" : "Sinks:") != std::string::npos) {
+                inSection = true;
+                continue;
+            }
+            if (inSection) {
+                if (line.find("Filters:") != std::string::npos || line.find("Streams:") != std::string::npos || line.find("Video") != std::string::npos) {
+                    inSection = false;
+                    break;
+                }
+                auto dot = line.find('.');
+                auto volPos = line.find("[vol:");
+                if (dot != std::string::npos && volPos != std::string::npos && volPos > dot) {
+                    AudioDevice a;
+                    std::string idStr = ui::trim(line.substr(0, dot));
+                    if (idStr.find('*') != std::string::npos) idStr = ui::trim(idStr.substr(idStr.find('*') + 1));
+                    a.index = std::atoi(idStr.c_str());
+                    a.name = idStr;
+                    a.description = ui::trim(line.substr(dot + 1, volPos - dot - 1));
+                    auto volEnd = line.find(']', volPos);
+                    if (volEnd != std::string::npos) {
+                        float v = std::atof(ui::trim(line.substr(volPos + 5, volEnd - volPos - 5)).c_str());
+                        a.volume = static_cast<int>(std::lround(v * 100.0f));
+                    }
+                    out.push_back(std::move(a));
+                }
+            }
+        }
+    }
+
     return out;
 }
 
@@ -939,23 +1055,38 @@ class VolumeControl {
 public:
     VolumeControl(std::function<std::vector<std::string>(int)> setVolume, std::function<std::vector<std::string>()> toggleMute)
         : m_setVolume(std::move(setVolume)), m_toggleMute(std::move(toggleMute)) {
-        m_slider.onChange([this](float v) { m_throttle.run(m_setVolume(static_cast<int>(std::lround(v)))); });
+        m_slider.onChange([this](float v) {
+            int vol = static_cast<int>(std::lround(v));
+            m_percent.setText(std::to_string(vol) + "%");
+            m_lastUserChange = std::chrono::steady_clock::now();
+            m_throttle.run(m_setVolume(vol));
+        });
         m_mute.onClick([this] { gx::run(m_toggleMute()); });
     }
     void update(int volume, bool mute, float max) {
         m_slider->setRange(0, max);
-        if (!m_slider->isPressed()) m_slider->setValue(static_cast<float>(volume));
+        auto now = std::chrono::steady_clock::now();
+        bool userInteractedRecently =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastUserChange).count() < 600;
+        if (!m_slider->isPressed() && !userInteractedRecently) {
+            m_slider->setValue(static_cast<float>(volume));
+            m_percent.setText(std::to_string(volume) + "%");
+        }
         m_mute->setIcon(mute ? Icon::SpeakerSlash : Icon::Speaker);
         m_slider.setDisabled(mute);
     }
-    [[nodiscard]] Element element() const { return HStack({m_mute, m_slider}).spacing(6).align(Alignment::Center); }
+    [[nodiscard]] Element element() const {
+        return HStack({m_mute, m_slider, m_percent}).spacing(8).align(Alignment::Center);
+    }
 
 private:
     std::function<std::vector<std::string>(int)> m_setVolume;
     std::function<std::vector<std::string>()> m_toggleMute;
     Throttle m_throttle;
-    Slider m_slider = Slider(0, 0, 100).width(240);
+    Slider m_slider = Slider(0, 0, 100).width(200);
+    Label m_percent = Label("0%").font(TextStyle::Caption).secondary().width(38);
     Button m_mute = Button(Icon::Speaker).style(ButtonStyle::Borderless).tooltip("Mute");
+    std::chrono::steady_clock::time_point m_lastUserChange{};
 };
 
 class SoundPanel {
@@ -967,9 +1098,48 @@ public:
         m_inputPort.onChange([this](int i) { choosePort(m_inputs, m_defaultSource, i, "set-source-port"); });
         m_balance.onChange([this](float b) { setBalance(b); });
         m_overAmplify.watch([this] { refresh(); });
+
+        m_testSound.onClick([this] {
+            gx::background([] {
+                if (gx::haveProgram("canberra-gtk-play")) {
+                    (void)gx::runSync({"canberra-gtk-play", "-i", "audio-channel-front-left", "-d", "Front Left"});
+                    (void)gx::runSync({"canberra-gtk-play", "-i", "audio-channel-front-right", "-d", "Front Right"});
+                } else if (gx::haveProgram("paplay")) {
+                    (void)gx::runSync({"paplay", "/usr/share/sounds/freedesktop/stereo/complete.oga"});
+                }
+            });
+        });
+
+        m_testMic.onClick([this] {
+            gx::background([this] {
+                gx::toUi([this] {
+                    m_testMic.setTitle(mayo::uiText("Recording..."));
+                    m_testMic.setDisabled(true);
+                });
+                std::string tmpWav = "/tmp/pulsar_mic_test.wav";
+                std::remove(tmpWav.c_str());
+                (void)gx::runSync({"timeout", "2", "parecord", "--file-format=wav", tmpWav});
+                gx::toUi([this] {
+                    m_testMic.setTitle(mayo::uiText("Playing..."));
+                });
+                (void)gx::runSync({"paplay", tmpWav});
+                std::remove(tmpWav.c_str());
+                gx::toUi([this] {
+                    m_testMic.setTitle(mayo::uiText("Test Microphone"));
+                    m_testMic.setDisabled(false);
+                });
+            });
+        });
+
+        // Synchronous initial load so pickers and sliders are populated immediately
+        refreshSync();
+
         gx::stream({"pactl", "subscribe"}, [changed = m_changed](const std::string& line) mutable {
-            if (line.find("'change'") != std::string::npos || line.find("'new'") != std::string::npos ||
-                line.find("'remove'") != std::string::npos)
+            // Ignore client connection/disconnection and sink-input events to prevent infinite self-trigger loops
+            if (line.find(" on client ") != std::string::npos || line.find(" on sink-input ") != std::string::npos)
+                return;
+            if (line.find(" on sink ") != std::string::npos || line.find(" on source ") != std::string::npos ||
+                line.find(" on server ") != std::string::npos || line.find(" on card ") != std::string::npos)
                 changed();
         });
     }
@@ -977,8 +1147,9 @@ public:
     std::vector<Element> sections() {
         return {
             ui::section("Output", {FormRow("Output Device", m_outputPicker), m_outputPortRow, FormRow("Volume", m_outputVolume.element()),
-                                   m_balanceRow}),
-            ui::section("Input", {FormRow("Input Device", m_inputPicker), m_inputPortRow, FormRow("Volume", m_inputVolume.element())}),
+                                   m_balanceRow, FormRow("Sound Test", m_testSound)}),
+            ui::section("Input", {FormRow("Input Device", m_inputPicker), m_inputPortRow, FormRow("Volume", m_inputVolume.element()),
+                                  FormRow("Microphone Test", m_testMic)}),
             m_apps.element(),
             desk::kde() ? kde::soundsSection() :
             ui::section("Sounds", {ui::toggleRow("Alert Sounds", gx::Key("org.gnome.desktop.sound", "event-sounds")),
@@ -988,23 +1159,59 @@ public:
         };
     }
 
+    void refreshSync() {
+        auto sinkRes = gx::runSync({"pactl", "get-default-sink"});
+        auto sourceRes = gx::runSync({"pactl", "get-default-source"});
+        auto sinksRes = gx::runSync({"pactl", "-f", "json", "list", "sinks"});
+        auto sourcesRes = gx::runSync({"pactl", "-f", "json", "list", "sources"});
+        auto streamsRes = gx::runSync({"pactl", "-f", "json", "list", "sink-inputs"});
+
+        std::string defSink = ui::trim(sinkRes.out);
+        std::string defSource = ui::trim(sourceRes.out);
+        if (!defSink.empty()) m_defaultSink = defSink;
+        if (!defSource.empty()) m_defaultSource = defSource;
+
+        if (!sinksRes.out.empty()) {
+            auto outputs = parseDevices(sinksRes.out, false);
+            if (!outputs.empty()) m_outputs = std::move(outputs);
+        }
+        if (!sourcesRes.out.empty()) {
+            auto inputs = parseDevices(sourcesRes.out, true);
+            if (!inputs.empty()) m_inputs = std::move(inputs);
+        }
+
+        if (m_defaultSink.empty() && !m_outputs.empty()) m_defaultSink = m_outputs.front().name;
+        if (m_defaultSource.empty() && !m_inputs.empty()) m_defaultSource = m_inputs.front().name;
+
+        update(parseStreams(streamsRes.out));
+    }
+
     void refresh() {
-        // Five reads, then one update with consistent data.
-        gx::run(pactl({"get-default-sink"}), [this](const gx::ProcessResult& sink) {
-            m_defaultSink = ui::trim(sink.out);
-            gx::run(pactl({"get-default-source"}), [this](const gx::ProcessResult& source) {
-                m_defaultSource = ui::trim(source.out);
-                gx::run(pactl({"-f", "json", "list", "sinks"}), [this](const gx::ProcessResult& sinks) {
-                    m_outputs = parseDevices(sinks.out, false);
-                    gx::run(pactl({"-f", "json", "list", "sources"}), [this](const gx::ProcessResult& sources) {
-                        m_inputs = parseDevices(sources.out, true);
-                        gx::run(pactl({"-f", "json", "list", "sink-inputs"}), [this](const gx::ProcessResult& streams) {
-                            update(parseStreams(streams.out));
-                        }, false);
-                    }, false);
-                }, false);
-            }, false);
-        }, false);
+        gx::background([this] {
+            auto sinkRes = gx::runSync({"pactl", "get-default-sink"});
+            auto sourceRes = gx::runSync({"pactl", "get-default-source"});
+            auto sinksRes = gx::runSync({"pactl", "-f", "json", "list", "sinks"});
+            auto sourcesRes = gx::runSync({"pactl", "-f", "json", "list", "sources"});
+            auto streamsRes = gx::runSync({"pactl", "-f", "json", "list", "sink-inputs"});
+
+            std::string defSink = ui::trim(sinkRes.out);
+            std::string defSource = ui::trim(sourceRes.out);
+            auto outputs = parseDevices(sinksRes.out, false);
+            auto inputs = parseDevices(sourcesRes.out, true);
+            auto streams = parseStreams(streamsRes.out);
+
+            gx::toUi([this, defSink = std::move(defSink), defSource = std::move(defSource),
+                      outputs = std::move(outputs), inputs = std::move(inputs),
+                      streams = std::move(streams)]() mutable {
+                if (!defSink.empty()) m_defaultSink = std::move(defSink);
+                if (!defSource.empty()) m_defaultSource = std::move(defSource);
+                if (!outputs.empty()) m_outputs = std::move(outputs);
+                if (!inputs.empty()) m_inputs = std::move(inputs);
+                if (m_defaultSink.empty() && !m_outputs.empty()) m_defaultSink = m_outputs.front().name;
+                if (m_defaultSource.empty() && !m_inputs.empty()) m_defaultSource = m_inputs.front().name;
+                update(std::move(streams));
+            });
+        });
     }
 
 private:
@@ -1017,7 +1224,15 @@ private:
 
     void choose(const std::vector<AudioDevice>& list, int i, const char* command) {
         if (i < 0 || i >= static_cast<int>(list.size())) return;
-        gx::run(pactl({command, list[static_cast<size_t>(i)].name}));
+        const auto& dev = list[static_cast<size_t>(i)];
+        if (std::string(command) == "set-default-sink") {
+            m_defaultSink = dev.name;
+            m_outputVolume.update(dev.volume, dev.mute, 100);
+        } else if (std::string(command) == "set-default-source") {
+            m_defaultSource = dev.name;
+            m_inputVolume.update(dev.volume, dev.mute, 100);
+        }
+        gx::run(pactl({command, dev.name}));
     }
 
     void choosePort(const std::vector<AudioDevice>& list, const std::string& device, int i, const char* command) {
@@ -1039,13 +1254,21 @@ private:
         std::vector<std::string> names;
         int sel = 0;
         for (size_t i = 0; i < list.size(); ++i) {
-            names.push_back(list[i].description);
+            std::string desc = list[i].description.empty() ? list[i].name : list[i].description;
+            names.push_back(desc);
             if (list[i].name == current) sel = static_cast<int>(i);
         }
-        if (names.empty()) names.push_back("No Devices");
-        picker->setOptions(names);
-        picker->setSelected(sel);
-        picker.setDisabled(list.empty());
+        if (names.empty()) {
+            names.push_back("No Devices");
+            picker->setOptions(names);
+            picker->setSelected(0);
+            picker.setDisabled(true);
+        } else {
+            picker->setOptions(names);
+            picker->setSelected(sel);
+            picker.setDisabled(false);
+        }
+        picker->invalidate();
     }
 
     static void fillPorts(Picker& picker, FormRow& row, const AudioDevice* d) {
@@ -1072,8 +1295,12 @@ private:
         const AudioDevice* in = find(m_inputs, m_defaultSource);
         fillPorts(m_outputPort, m_outputPortRow, out);
         fillPorts(m_inputPort, m_inputPortRow, in);
-        m_outputVolume.update(out ? out->volume : 0, out && out->mute, max);
-        m_inputVolume.update(in ? in->volume : 0, in && in->mute, max);
+        if (out) {
+            m_outputVolume.update(out->volume, out->mute, max);
+        }
+        if (in) {
+            m_inputVolume.update(in->volume, in->mute, max);
+        }
         m_balanceRow.setHidden(!out || out->channels != 2);
         if (out && !m_balance->isPressed()) m_balance->setValue(static_cast<float>(out->balance));
 
@@ -1109,30 +1336,46 @@ private:
     gx::Key m_overAmplify = desk::kde() ? kcfg::key("plasmaparc", "General", "RaiseMaximumVolume", "b", "false")
                                         : gx::Key("org.gnome.desktop.sound", "allow-volume-above-100-percent");
     gx::Debounce m_changed{0.15, [this] { refresh(); }};
-    Picker m_outputPicker{std::vector<std::string>{"—"}, 0};
-    Picker m_inputPicker{std::vector<std::string>{"—"}, 0};
-    Picker m_outputPort{std::vector<std::string>{"—"}, 0};
-    Picker m_inputPort{std::vector<std::string>{"—"}, 0};
+    Picker m_outputPicker = Picker(std::vector<std::string>{"—"}, 0).width(260);
+    Picker m_inputPicker = Picker(std::vector<std::string>{"—"}, 0).width(260);
+    Picker m_outputPort = Picker(std::vector<std::string>{"—"}, 0).width(260);
+    Picker m_inputPort = Picker(std::vector<std::string>{"—"}, 0).width(260);
     FormRow m_outputPortRow{"Output Port", m_outputPort};
     FormRow m_inputPortRow{"Input Port", m_inputPort};
-    VolumeControl m_outputVolume{[this](int v) { return pactl({"set-sink-volume", m_defaultSink, std::to_string(v) + "%"}); },
-                                 [this] { return pactl({"set-sink-mute", m_defaultSink, "toggle"}); }};
-    VolumeControl m_inputVolume{[this](int v) { return pactl({"set-source-volume", m_defaultSource, std::to_string(v) + "%"}); },
-                                [this] { return pactl({"set-source-mute", m_defaultSource, "toggle"}); }};
+    VolumeControl m_outputVolume{
+        [this](int v) {
+            std::string target = m_defaultSink.empty() ? "@DEFAULT_SINK@" : m_defaultSink;
+            return pactl({"set-sink-volume", target, std::to_string(v) + "%"});
+        },
+        [this] {
+            std::string target = m_defaultSink.empty() ? "@DEFAULT_SINK@" : m_defaultSink;
+            return pactl({"set-sink-mute", target, "toggle"});
+        }};
+    VolumeControl m_inputVolume{
+        [this](int v) {
+            std::string target = m_defaultSource.empty() ? "@DEFAULT_SOURCE@" : m_defaultSource;
+            return pactl({"set-source-volume", target, std::to_string(v) + "%"});
+        },
+        [this] {
+            std::string target = m_defaultSource.empty() ? "@DEFAULT_SOURCE@" : m_defaultSource;
+            return pactl({"set-source-mute", target, "toggle"});
+        }};
     Slider m_balance = Slider(0, -1, 1).width(240).step(0.05f);
     FormRow m_balanceRow{"Balance", HStack({Label("L").secondary(), m_balance, Label("R").secondary()}).spacing(6).align(Alignment::Center)};
+    Button m_testSound = Button(mayo::uiText("Test Speakers"));
+    Button m_testMic = Button(mayo::uiText("Test Microphone"));
     Throttle m_balanceThrottle;
     ui::DynamicSection m_apps{"Apps", "No apps are playing sound."};
 };
 
 }  // namespace
 
-Element soundPanel(Context& /*ctx*/) {
+Element soundPanel(Context& ctx) {
     if (!gx::haveProgram("pactl"))
         return ui::unavailable(Icon::Speaker, "Sound Settings Aren't Available",
                                "Install pactl (pulseaudio-utils or pipewire-pulse) to control audio devices.");
     auto panel = std::make_shared<SoundPanel>();
-    panel->refresh();
+    ctx.onShown.emplace("sound", [p = panel.get()] { p->refresh(); });
     return ui::page(panel->sections(), panel);
 }
 
@@ -1142,7 +1385,6 @@ namespace {
 
 constexpr const char* kUPower = "org.freedesktop.UPower";
 constexpr const char* kUPowerDevice = "org.freedesktop.UPower.Device";
-constexpr const char* kPowerPlugin = "org.gnome.settings-daemon.plugins.power";
 
 std::string hoursMinutes(std::int64_t seconds) {
     const std::int64_t h = seconds / 3600;
@@ -1161,44 +1403,6 @@ const char* stateName(std::int64_t state) {
         case 6: return "Discharging";
         default: return "Unknown";
     }
-}
-
-/// Picker for "suspend after" that drives two keys: the action type and its timeout.
-FormRow suspendRow(const std::string& title, const std::string& prefix) {
-    gx::Key type(kPowerPlugin, prefix + "-type");
-    gx::Key timeout(kPowerPlugin, prefix + "-timeout");
-    const std::vector<int> minutes{0, 15, 20, 25, 30, 45, 60, 80, 90, 100, 120};
-    std::vector<std::string> names;
-    for (int m : minutes) names.push_back(m == 0 ? "Off" : ui::formatDuration(m * 60));
-    if (!type || !timeout) return ui::pickerRow(title, {}, {});
-    auto backend = std::make_shared<gx::KeyBackend>();
-    backend->type = "i";
-    backend->fallback = "0";
-    backend->read = [type, timeout, minutes]() -> std::optional<std::string> {
-        if (type.getString() == "nothing") return "0";
-        int best = 1;
-        for (size_t i = 1; i < minutes.size(); ++i) {
-            if (std::abs(minutes[i] * 60 - timeout.getInt()) <
-                std::abs(minutes[static_cast<size_t>(best)] * 60 - timeout.getInt()))
-                best = static_cast<int>(i);
-        }
-        return std::to_string(best);
-    };
-    backend->writable = [type, timeout] { return type.writable() && timeout.writable(); };
-    backend->write = [type, timeout, minutes](const std::optional<std::string>& value, gx::WriteDone) {
-        const int i = value ? std::atoi(value->c_str()) : 0;
-        if (i == 0) return type.setString("nothing");
-        if (i < 0 || i >= static_cast<int>(minutes.size())) return gx::WriteResult::failure("Invalid suspend timeout");
-        auto result = timeout.setInt(minutes[static_cast<size_t>(i)] * 60);
-        return result.ok() ? type.setString("suspend") : result;
-    };
-    backend->watch = [type, timeout](std::function<void()> fn) {
-        type.watch(fn);
-        timeout.watch(std::move(fn));
-    };
-    std::vector<ui::Option> options;
-    for (size_t i = 0; i < names.size(); ++i) options.push_back({names[i], std::to_string(i)});
-    return ui::pickerRow(title, gx::Key(backend), options);
 }
 
 class PowerPanel {
